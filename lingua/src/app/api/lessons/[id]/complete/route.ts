@@ -21,8 +21,8 @@ export async function POST(
   }
   const score = Math.max(0, Math.min(100, Math.round(Number(body.score) || 0)));
 
-  const result = recordStudy(userId, id, score);
-  const user = getUserById(userId);
+  const result = await recordStudy(userId, id, score);
+  const user = await getUserById(userId);
 
   return NextResponse.json({ ...result, user });
 }

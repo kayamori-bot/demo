@@ -20,10 +20,10 @@ export async function GET() {
     });
   }
 
-  const user = getUserById(userId);
-  const progress = getProgress(userId);
-  const completedCount = getCompletedCount(userId);
-  const allLessons = getAllLessons();
+  const user = await getUserById(userId);
+  const progress = await getProgress(userId);
+  const completedCount = await getCompletedCount(userId);
+  const allLessons = await getAllLessons();
 
   // 个性化推荐：每种语言推荐下一节未完成课程
   const completedSet = new Set(

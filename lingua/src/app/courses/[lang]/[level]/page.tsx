@@ -15,10 +15,10 @@ export default async function LevelPage({
   if (!language || !levelMeta) notFound();
 
   const userId = await getSessionUserId();
-  const lessons = getLessonsByLanguage(lang).filter(
+  const lessons = (await getLessonsByLanguage(lang)).filter(
     (l) => l.level === level
   );
-  const progress = userId ? getProgress(userId) : [];
+  const progress = userId ? await getProgress(userId) : [];
   const progressMap = new Map(
     progress.map((p) => [p.lesson_id, p])
   );

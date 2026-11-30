@@ -4,7 +4,7 @@ import { createPost, getPosts } from "@/lib/db";
 import { checkAndUnlockAchievements } from "@/lib/game";
 
 export async function GET() {
-  const posts = getPosts();
+  const posts = await getPosts();
   return NextResponse.json({ posts });
 }
 
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "内容最多 500 字" }, { status: 400 });
   }
 
-  const post = createPost(userId, content, language);
-  const newAchievements = checkAndUnlockAchievements(userId);
+  const post = await createPost(userId, content, language);
+  const newAchievements = await checkAndUnlockAchievements(userId);
   return NextResponse.json({ post, newAchievements });
 }

@@ -5,8 +5,8 @@ import { getSessionUserId } from "@/lib/auth";
 
 export default async function CoursesPage() {
   const userId = await getSessionUserId();
-  const allLessons = getAllLessons();
-  const progress = userId ? getProgress(userId) : [];
+  const allLessons = await getAllLessons();
+  const progress = userId ? await getProgress(userId) : [];
   const completedSet = new Set(
     progress.filter((p) => p.completed).map((p) => p.lesson_id)
   );

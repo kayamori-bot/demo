@@ -7,7 +7,7 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const comments = getComments(Number(id));
+  const comments = await getComments(Number(id));
   return NextResponse.json({ comments });
 }
 
@@ -27,6 +27,6 @@ export async function POST(
     return NextResponse.json({ error: "评论不能为空" }, { status: 400 });
   }
 
-  const comment = createComment(Number(id), userId, content);
+  const comment = await createComment(Number(id), userId, content);
   return NextResponse.json({ comment });
 }

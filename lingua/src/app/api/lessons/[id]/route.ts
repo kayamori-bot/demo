@@ -7,7 +7,7 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const lesson = getLessonById(id);
+  const lesson = await getLessonById(id);
   if (!lesson) {
     return NextResponse.json({ error: "课程不存在" }, { status: 404 });
   }
@@ -16,7 +16,7 @@ export async function GET(
   let progress = null;
   if (userId) {
     progress =
-      getProgress(userId).find((p) => p.lesson_id === id) ?? null;
+      (await getProgress(userId)).find((p) => p.lesson_id === id) ?? null;
   }
 
   return NextResponse.json({ lesson, progress });

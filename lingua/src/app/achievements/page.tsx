@@ -6,8 +6,8 @@ export default async function AchievementsPage() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
 
-  const all = getAllAchievements();
-  const unlocked = new Set(getUserAchievements(user.id).map((a) => a.code));
+  const all = await getAllAchievements();
+  const unlocked = new Set((await getUserAchievements(user.id)).map((a) => a.code));
 
   return (
     <div className="mx-auto w-full max-w-5xl flex-1 px-4 py-10 sm:px-6">

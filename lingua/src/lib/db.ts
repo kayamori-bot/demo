@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import { Pool } from "pg";
 import path from "node:path";
 import fs from "node:fs";
 import { lessons, achievements } from "./data";
@@ -10,132 +10,225 @@ import type {
   User,
 } from "./types";
 
-let db: DatabaseSync | null = null;
+// ---------------------------------------------------------------------------
+// 数据层：PostgreSQL（DATABASE_URL）为主，未配置时回退到本地 SQLite（开发用）。
+// 生产运行时为 Node.js 20，不支持 node:sqlite，因此 node:sqlite 仅在回退分支懒加载。
+// ---------------------------------------------------------------------------
 
-function getDb(): DatabaseSync {
-  if (db) return db;
-  const dir = path.join(process.cwd(), "data");
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "lingua.db");
-  db = new DatabaseSync(file);
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
-  initSchema(db);
-  seed(db);
-  return db;
-}
-
-function initSchema(db: DatabaseSync) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      email TEXT UNIQUE NOT NULL,
-      username TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      avatar TEXT NOT NULL DEFAULT '🦊',
-      xp INTEGER NOT NULL DEFAULT 0,
-      streak INTEGER NOT NULL DEFAULT 0,
-      last_study_date TEXT,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS lessons (
-      id TEXT PRIMARY KEY,
-      language TEXT NOT NULL,
-      level TEXT NOT NULL,
-      ord INTEGER NOT NULL,
-      title TEXT NOT NULL,
-      title_cn TEXT NOT NULL,
-      description TEXT NOT NULL,
-      icon TEXT NOT NULL,
-      color TEXT NOT NULL,
-      vocab TEXT NOT NULL,
-      grammar TEXT NOT NULL,
-      listening TEXT NOT NULL,
-      speaking TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS user_progress (
-      user_id INTEGER NOT NULL,
-      lesson_id TEXT NOT NULL,
-      completed INTEGER NOT NULL DEFAULT 0,
-      score INTEGER NOT NULL DEFAULT 0,
-      completed_at TEXT,
-      PRIMARY KEY (user_id, lesson_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS achievements (
-      code TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      description TEXT NOT NULL,
-      icon TEXT NOT NULL,
-      xp INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS user_achievements (
-      user_id INTEGER NOT NULL,
-      achievement_code TEXT NOT NULL,
-      unlocked_at TEXT NOT NULL,
-      PRIMARY KEY (user_id, achievement_code)
-    );
-
-    CREATE TABLE IF NOT EXISTS posts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL,
-      content TEXT NOT NULL,
-      language TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS comments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      post_id INTEGER NOT NULL,
-      user_id INTEGER NOT NULL,
-      content TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-  `);
-}
-
-function seed(db: DatabaseSync) {
-  const count = db.prepare("SELECT COUNT(*) AS c FROM lessons").get() as {
-    c: number;
+type SqliteDb = {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => {
+    run: (...params: unknown[]) => { changes: number; lastInsertRowid: number | bigint };
+    get: (...params: unknown[]) => Record<string, unknown> | undefined;
+    all: (...params: unknown[]) => Record<string, unknown>[];
   };
-  if (count.c > 0) return;
+};
 
-  const insertLesson = db.prepare(`
-    INSERT INTO lessons (id, language, level, ord, title, title_cn, description, icon, color, vocab, grammar, listening, speaking)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+let pool: Pool | null = null;
+let sqlite: SqliteDb | null = null;
+let usingPg: boolean | null = null;
+let ready = false;
+
+const PG_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    username TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    avatar TEXT NOT NULL DEFAULT '🦊',
+    xp INTEGER NOT NULL DEFAULT 0,
+    streak INTEGER NOT NULL DEFAULT 0,
+    last_study_date TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS lessons (
+    id TEXT PRIMARY KEY,
+    language TEXT NOT NULL,
+    level TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    title_cn TEXT NOT NULL,
+    description TEXT NOT NULL,
+    icon TEXT NOT NULL,
+    color TEXT NOT NULL,
+    vocab TEXT NOT NULL,
+    grammar TEXT NOT NULL,
+    listening TEXT NOT NULL,
+    speaking TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_progress (
+    user_id INTEGER NOT NULL,
+    lesson_id TEXT NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0,
+    score INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT,
+    PRIMARY KEY (user_id, lesson_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS achievements (
+    code TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    icon TEXT NOT NULL,
+    xp INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_achievements (
+    user_id INTEGER NOT NULL,
+    achievement_code TEXT NOT NULL,
+    unlocked_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, achievement_code)
+  )`,
+  `CREATE TABLE IF NOT EXISTS posts (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    language TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS comments (
+    id SERIAL PRIMARY KEY,
+    post_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+];
+
+const SQLITE_SCHEMA = PG_SCHEMA.map((s) =>
+  s.replace(/SERIAL PRIMARY KEY/g, "INTEGER PRIMARY KEY AUTOINCREMENT")
+);
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function toPg(sql: string): string {
+  let i = 0;
+  return sql.replace(/\?/g, () => `$${++i}`);
+}
+
+function sslConfig(): boolean | undefined {
+  const url = process.env.DATABASE_URL;
+  if (!url) return undefined;
+  if (process.env.DATABASE_SSL === "true") return true;
+  // 云数据库（Neon/Supabase 等）通常需要 SSL；本地 localhost 不需要。
+  const isLocal = /localhost|127\.0\.0\.1|::1/i.test(url);
+  const wantsSsl = /sslmode=require|sslmode=verify/i.test(url);
+  return !isLocal || wantsSsl ? true : undefined;
+}
+
+async function ensureDriver(): Promise<void> {
+  if (ready) return;
+
+  if (process.env.DATABASE_URL) {
+    usingPg = true;
+    pool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      max: 5,
+      ssl: sslConfig(),
+    });
+    for (const stmt of PG_SCHEMA) {
+      await pool.query(stmt);
+    }
+  } else {
+    usingPg = false;
+    const mod = await import("node:sqlite");
+    const { DatabaseSync } = mod as unknown as {
+      DatabaseSync: new (file: string) => SqliteDb;
+    };
+    const dir = path.join(process.cwd(), "data");
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(path.join(dir, "lingua.db"));
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    for (const stmt of SQLITE_SCHEMA) {
+      db.exec(stmt);
+    }
+    sqlite = db;
+  }
+
+  await seed();
+  ready = true;
+}
+
+async function seed(): Promise<void> {
+  const countRow = await qOne<{ c: number | string }>(
+    "SELECT COUNT(*) AS c FROM lessons"
+  );
+  if (Number(countRow?.c ?? 0) > 0) return;
 
   for (const l of lessons) {
-    insertLesson.run(
-      l.id,
-      l.language,
-      l.level,
-      l.order,
-      l.title,
-      l.titleCn,
-      l.description,
-      l.icon,
-      l.color,
-      JSON.stringify(l.vocab),
-      JSON.stringify(l.grammar),
-      JSON.stringify(l.listening),
-      JSON.stringify(l.speaking)
+    await qExec(
+      `INSERT INTO lessons (id, language, level, ord, title, title_cn, description, icon, color, vocab, grammar, listening, speaking)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        l.id,
+        l.language,
+        l.level,
+        l.order,
+        l.title,
+        l.titleCn,
+        l.description,
+        l.icon,
+        l.color,
+        JSON.stringify(l.vocab),
+        JSON.stringify(l.grammar),
+        JSON.stringify(l.listening),
+        JSON.stringify(l.speaking),
+      ]
     );
   }
 
-  const insertAchievement = db.prepare(`
-    INSERT INTO achievements (code, name, description, icon, xp)
-    VALUES (?, ?, ?, ?, ?)
-  `);
   for (const a of achievements) {
-    insertAchievement.run(a.code, a.name, a.description, a.icon, a.xp);
+    await qExec(
+      "INSERT INTO achievements (code, name, description, icon, xp) VALUES (?, ?, ?, ?, ?)",
+      [a.code, a.name, a.description, a.icon, a.xp]
+    );
   }
 }
 
-// ---------- 类型安全的行映射 ----------
+// 低层查询助手（调用前需已 ensureDriver）
+async function qAll<T>(sql: string, params: unknown[] = []): Promise<T[]> {
+  if (usingPg) {
+    const r = await pool!.query(toPg(sql), params);
+    return r.rows as T[];
+  }
+  return sqlite!.prepare(sql).all(...params) as unknown as T[];
+}
+
+async function qOne<T>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+  if (usingPg) {
+    const r = await pool!.query(toPg(sql), params);
+    return r.rows[0] as T | undefined;
+  }
+  return sqlite!.prepare(sql).get(...params) as unknown as T | undefined;
+}
+
+async function qExec(sql: string, params: unknown[] = []): Promise<number> {
+  if (usingPg) {
+    const r = await pool!.query(toPg(sql), params);
+    return r.rowCount ?? 0;
+  }
+  const r = sqlite!.prepare(sql).run(...params);
+  return Number(r.changes);
+}
+
+async function qInsert(table: string, cols: string[], values: unknown[]): Promise<number> {
+  const placeholders = values.map(() => "?").join(", ");
+  const colList = cols.join(", ");
+  if (usingPg) {
+    const r = await pool!.query(
+      `INSERT INTO ${table} (${colList}) VALUES (${toPg(placeholders)}) RETURNING id`,
+      values
+    );
+    return Number(r.rows[0].id);
+  }
+  const r = sqlite!.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`).run(...values);
+  return Number(r.lastInsertRowid);
+}
+
+// ---------------------------------------------------------------------------
+// 行映射
+// ---------------------------------------------------------------------------
 
 interface UserRow {
   id: number;
@@ -151,12 +244,12 @@ interface UserRow {
 
 function toUser(row: UserRow): User {
   return {
-    id: row.id,
+    id: Number(row.id),
     email: row.email,
     username: row.username,
     avatar: row.avatar,
-    xp: row.xp,
-    streak: row.streak,
+    xp: Number(row.xp),
+    streak: Number(row.streak),
     last_study_date: row.last_study_date,
     created_at: row.created_at,
   };
@@ -183,7 +276,7 @@ function toLessonMeta(row: LessonRow): LessonMeta {
     id: row.id,
     language: row.language,
     level: row.level,
-    order: row.ord,
+    order: Number(row.ord),
     title: row.title,
     titleCn: row.title_cn,
     description: row.description,
@@ -194,15 +287,7 @@ function toLessonMeta(row: LessonRow): LessonMeta {
 
 function toLesson(row: LessonRow): Lesson {
   return {
-    id: row.id,
-    language: row.language,
-    level: row.level,
-    order: row.ord,
-    title: row.title,
-    titleCn: row.title_cn,
-    description: row.description,
-    icon: row.icon,
-    color: row.color,
+    ...toLessonMeta(row),
     vocab: JSON.parse(row.vocab),
     grammar: JSON.parse(row.grammar),
     listening: JSON.parse(row.listening),
@@ -210,202 +295,210 @@ function toLesson(row: LessonRow): Lesson {
   };
 }
 
-// ---------- 用户 ----------
+// ---------------------------------------------------------------------------
+// 用户
+// ---------------------------------------------------------------------------
 
-export function getUserByEmail(email: string): (User & { password_hash: string }) | null {
-  const row = getDb()
-    .prepare("SELECT * FROM users WHERE email = ?")
-    .get(email) as UserRow | undefined;
-  return row
-    ? { ...toUser(row), password_hash: row.password_hash }
-    : null;
+export async function getUserByEmail(
+  email: string
+): Promise<(User & { password_hash: string }) | null> {
+  await ensureDriver();
+  const row = await qOne<UserRow>("SELECT * FROM users WHERE email = ?", [email]);
+  return row ? { ...toUser(row), password_hash: row.password_hash } : null;
 }
 
-export function getUserById(id: number): User | null {
-  const row = getDb().prepare("SELECT * FROM users WHERE id = ?").get(id) as
-    | UserRow
-    | undefined;
+export async function getUserById(id: number): Promise<User | null> {
+  await ensureDriver();
+  const row = await qOne<UserRow>("SELECT * FROM users WHERE id = ?", [id]);
   return row ? toUser(row) : null;
 }
 
-export function createUser(
+export async function createUser(
   email: string,
   username: string,
   passwordHash: string,
   avatar: string
-): User {
-  const now = new Date().toISOString();
-  const result = getDb()
-    .prepare(
-      "INSERT INTO users (email, username, password_hash, avatar, created_at) VALUES (?, ?, ?, ?, ?)"
-    )
-    .run(email, username, passwordHash, avatar, now);
-  return getUserById(Number(result.lastInsertRowid))!;
+): Promise<User> {
+  await ensureDriver();
+  const id = await qInsert(
+    "users",
+    ["email", "username", "password_hash", "avatar", "created_at"],
+    [email, username, passwordHash, avatar, now()]
+  );
+  return (await getUserById(id))!;
 }
 
-export function addXp(userId: number, amount: number) {
-  getDb()
-    .prepare("UPDATE users SET xp = xp + ? WHERE id = ?")
-    .run(amount, userId);
+export async function addXp(userId: number, amount: number): Promise<void> {
+  await ensureDriver();
+  await qExec("UPDATE users SET xp = xp + ? WHERE id = ?", [amount, userId]);
 }
 
-export function updateStreak(userId: number, streak: number, lastStudyDate: string) {
-  getDb()
-    .prepare("UPDATE users SET streak = ?, last_study_date = ? WHERE id = ?")
-    .run(streak, lastStudyDate, userId);
+export async function updateStreak(
+  userId: number,
+  streak: number,
+  lastStudyDate: string
+): Promise<void> {
+  await ensureDriver();
+  await qExec("UPDATE users SET streak = ?, last_study_date = ? WHERE id = ?", [
+    streak,
+    lastStudyDate,
+    userId,
+  ]);
 }
 
-// ---------- 课程 ----------
+// ---------------------------------------------------------------------------
+// 课程
+// ---------------------------------------------------------------------------
 
-export function getAllLessons(): LessonMeta[] {
-  const rows = getDb()
-    .prepare("SELECT * FROM lessons ORDER BY language, level, ord")
-    .all() as unknown as LessonRow[];
+export async function getAllLessons(): Promise<LessonMeta[]> {
+  await ensureDriver();
+  const rows = await qAll<LessonRow>(
+    "SELECT * FROM lessons ORDER BY language, level, ord"
+  );
   return rows.map(toLessonMeta);
 }
 
-export function getLessonById(id: string): Lesson | null {
-  const row = getDb().prepare("SELECT * FROM lessons WHERE id = ?").get(id) as
-    | LessonRow
-    | undefined;
+export async function getLessonById(id: string): Promise<Lesson | null> {
+  await ensureDriver();
+  const row = await qOne<LessonRow>("SELECT * FROM lessons WHERE id = ?", [id]);
   return row ? toLesson(row) : null;
 }
 
-export function getLessonsByLanguage(language: string): LessonMeta[] {
-  const rows = getDb()
-    .prepare("SELECT * FROM lessons WHERE language = ? ORDER BY level, ord")
-    .all(language) as unknown as LessonRow[];
+export async function getLessonsByLanguage(language: string): Promise<LessonMeta[]> {
+  await ensureDriver();
+  const rows = await qAll<LessonRow>(
+    "SELECT * FROM lessons WHERE language = ? ORDER BY level, ord",
+    [language]
+  );
   return rows.map(toLessonMeta);
 }
 
-// ---------- 进度 ----------
+// ---------------------------------------------------------------------------
+// 进度
+// ---------------------------------------------------------------------------
 
-export function getProgress(userId: number): ProgressRecord[] {
-  const rows = getDb()
-    .prepare("SELECT * FROM user_progress WHERE user_id = ?")
-    .all(userId) as Array<{
+export async function getProgress(userId: number): Promise<ProgressRecord[]> {
+  await ensureDriver();
+  const rows = await qAll<{
     lesson_id: string;
     completed: number;
     score: number;
     completed_at: string | null;
-  }>;
+  }>("SELECT * FROM user_progress WHERE user_id = ?", [userId]);
   return rows.map((r) => ({
     lesson_id: r.lesson_id,
-    completed: r.completed,
-    score: r.score,
+    completed: Number(r.completed),
+    score: Number(r.score),
     completed_at: r.completed_at,
   }));
 }
 
-export function getCompletedCount(userId: number): number {
-  const row = getDb()
-    .prepare(
-      "SELECT COUNT(*) AS c FROM user_progress WHERE user_id = ? AND completed = 1"
-    )
-    .get(userId) as { c: number };
-  return row.c;
+export async function getCompletedCount(userId: number): Promise<number> {
+  await ensureDriver();
+  const row = await qOne<{ c: number | string }>(
+    "SELECT COUNT(*) AS c FROM user_progress WHERE user_id = ? AND completed = 1",
+    [userId]
+  );
+  return Number(row?.c ?? 0);
 }
 
-export function saveProgress(
+export async function saveProgress(
   userId: number,
   lessonId: string,
   score: number
-): { completed: boolean; xpEarned: number } {
-  const now = new Date().toISOString();
-  const existing = getDb()
-    .prepare("SELECT * FROM user_progress WHERE user_id = ? AND lesson_id = ?")
-    .get(userId, lessonId) as
-    | { completed: number; score: number }
-    | undefined;
+): Promise<{ completed: boolean; xpEarned: number }> {
+  await ensureDriver();
+  const existing = await qOne<{ completed: number; score: number }>(
+    "SELECT * FROM user_progress WHERE user_id = ? AND lesson_id = ?",
+    [userId, lessonId]
+  );
 
   const completed = score >= 60;
   const xpEarned = completed ? 20 : 5;
+  const ts = now();
 
   if (existing) {
-    const wasCompleted = existing.completed === 1;
-    const betterScore = score > existing.score;
-    getDb()
-      .prepare(
-        "UPDATE user_progress SET score = ?, completed = ?, completed_at = ? WHERE user_id = ? AND lesson_id = ?"
-      )
-      .run(
+    const wasCompleted = Number(existing.completed) === 1;
+    const betterScore = score > Number(existing.score);
+    await qExec(
+      "UPDATE user_progress SET score = ?, completed = ?, completed_at = ? WHERE user_id = ? AND lesson_id = ?",
+      [
         betterScore ? score : existing.score,
         wasCompleted || completed ? 1 : 0,
-        wasCompleted || completed ? now : null,
+        wasCompleted || completed ? ts : null,
         userId,
-        lessonId
-      );
-    // 只有首次完成才给满额经验
-    if (!wasCompleted && completed) addXp(userId, xpEarned);
-    else if (betterScore && !completed) addXp(userId, 0);
+        lessonId,
+      ]
+    );
+    if (!wasCompleted && completed) await addXp(userId, xpEarned);
   } else {
-    getDb()
-      .prepare(
-        "INSERT INTO user_progress (user_id, lesson_id, completed, score, completed_at) VALUES (?, ?, ?, ?, ?)"
-      )
-      .run(userId, lessonId, completed ? 1 : 0, score, completed ? now : null);
-    if (completed) addXp(userId, xpEarned);
+    await qExec(
+      "INSERT INTO user_progress (user_id, lesson_id, completed, score, completed_at) VALUES (?, ?, ?, ?, ?)",
+      [userId, lessonId, completed ? 1 : 0, score, completed ? ts : null]
+    );
+    if (completed) await addXp(userId, xpEarned);
   }
 
   return { completed, xpEarned: completed ? xpEarned : 0 };
 }
 
-// ---------- 成就 ----------
+// ---------------------------------------------------------------------------
+// 成就
+// ---------------------------------------------------------------------------
 
-export function getAllAchievements(): Achievement[] {
-  const rows = getDb()
-    .prepare("SELECT * FROM achievements ORDER BY xp")
-    .all() as Array<{
+export async function getAllAchievements(): Promise<Achievement[]> {
+  await ensureDriver();
+  const rows = await qAll<{
     code: string;
     name: string;
     description: string;
     icon: string;
     xp: number;
-  }>;
+  }>("SELECT * FROM achievements ORDER BY xp");
   return rows.map((r) => ({
     code: r.code,
     name: r.name,
     description: r.description,
     icon: r.icon,
-    xp: r.xp,
+    xp: Number(r.xp),
   }));
 }
 
-export function getUserAchievements(userId: number): Array<{
-  code: string;
-  unlocked_at: string;
-}> {
-  return getDb()
-    .prepare(
-      "SELECT achievement_code AS code, unlocked_at FROM user_achievements WHERE user_id = ?"
-    )
-    .all(userId) as Array<{ code: string; unlocked_at: string }>;
+export async function getUserAchievements(
+  userId: number
+): Promise<Array<{ code: string; unlocked_at: string }>> {
+  await ensureDriver();
+  return qAll<{ code: string; unlocked_at: string }>(
+    "SELECT achievement_code AS code, unlocked_at FROM user_achievements WHERE user_id = ?",
+    [userId]
+  );
 }
 
-export function unlockAchievement(
+export async function unlockAchievement(
   userId: number,
   code: string
-): { unlocked: boolean; xp: number } {
-  const existing = getDb()
-    .prepare(
-      "SELECT 1 AS x FROM user_achievements WHERE user_id = ? AND achievement_code = ?"
-    )
-    .get(userId, code);
+): Promise<{ unlocked: boolean; xp: number }> {
+  await ensureDriver();
+  const existing = await qOne(
+    "SELECT 1 AS x FROM user_achievements WHERE user_id = ? AND achievement_code = ?",
+    [userId, code]
+  );
   if (existing) return { unlocked: false, xp: 0 };
 
-  const now = new Date().toISOString();
-  getDb()
-    .prepare(
-      "INSERT INTO user_achievements (user_id, achievement_code, unlocked_at) VALUES (?, ?, ?)"
-    )
-    .run(userId, code, now);
-  const achievement = getAllAchievements().find((a) => a.code === code);
+  await qExec(
+    "INSERT INTO user_achievements (user_id, achievement_code, unlocked_at) VALUES (?, ?, ?)",
+    [userId, code, now()]
+  );
+  const all = await getAllAchievements();
+  const achievement = all.find((a) => a.code === code);
   const xp = achievement ? achievement.xp : 0;
-  if (xp > 0) addXp(userId, xp);
+  if (xp > 0) await addXp(userId, xp);
   return { unlocked: true, xp };
 }
 
-// ---------- 社区 ----------
+// ---------------------------------------------------------------------------
+// 社区
+// ---------------------------------------------------------------------------
 
 export interface Post {
   id: number;
@@ -417,34 +510,34 @@ export interface Post {
   created_at: string;
 }
 
-export function getPosts(): Post[] {
-  return getDb()
-    .prepare(
-      `SELECT p.id, p.user_id, p.content, p.language, p.created_at, u.username, u.avatar
-       FROM posts p JOIN users u ON u.id = p.user_id
-       ORDER BY p.id DESC LIMIT 100`
-    )
-    .all() as unknown as Post[];
+export async function getPosts(): Promise<Post[]> {
+  await ensureDriver();
+  const rows = await qAll<Post>(
+    `SELECT p.id, p.user_id, p.content, p.language, p.created_at, u.username, u.avatar
+     FROM posts p JOIN users u ON u.id = p.user_id
+     ORDER BY p.id DESC LIMIT 100`
+  );
+  return rows.map((r) => ({ ...r, id: Number(r.id), user_id: Number(r.user_id) }));
 }
 
-export function createPost(
+export async function createPost(
   userId: number,
   content: string,
   language: string
-): Post {
-  const now = new Date().toISOString();
-  const result = getDb()
-    .prepare(
-      "INSERT INTO posts (user_id, content, language, created_at) VALUES (?, ?, ?, ?)"
-    )
-    .run(userId, content, language, now);
-  const row = getDb()
-    .prepare(
-      `SELECT p.id, p.user_id, p.content, p.language, p.created_at, u.username, u.avatar
-       FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = ?`
-    )
-    .get(Number(result.lastInsertRowid)) as unknown as Post;
-  return row;
+): Promise<Post> {
+  await ensureDriver();
+  const id = await qInsert("posts", ["user_id", "content", "language", "created_at"], [
+    userId,
+    content,
+    language,
+    now(),
+  ]);
+  const row = await qOne<Post>(
+    `SELECT p.id, p.user_id, p.content, p.language, p.created_at, u.username, u.avatar
+     FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = ?`,
+    [id]
+  );
+  return { ...row!, id: Number(row!.id), user_id: Number(row!.user_id) };
 }
 
 export interface Comment {
@@ -457,56 +550,61 @@ export interface Comment {
   created_at: string;
 }
 
-export function getComments(postId: number): Comment[] {
-  return getDb()
-    .prepare(
-      `SELECT c.id, c.post_id, c.user_id, c.content, c.created_at, u.username, u.avatar
-       FROM comments c JOIN users u ON u.id = c.user_id
-       WHERE c.post_id = ? ORDER BY c.id ASC`
-    )
-    .all(postId) as unknown as Comment[];
+export async function getComments(postId: number): Promise<Comment[]> {
+  await ensureDriver();
+  const rows = await qAll<Comment>(
+    `SELECT c.id, c.post_id, c.user_id, c.content, c.created_at, u.username, u.avatar
+     FROM comments c JOIN users u ON u.id = c.user_id
+     WHERE c.post_id = ? ORDER BY c.id ASC`,
+    [postId]
+  );
+  return rows.map((r) => ({
+    ...r,
+    id: Number(r.id),
+    post_id: Number(r.post_id),
+    user_id: Number(r.user_id),
+  }));
 }
 
-export function createComment(
+export async function createComment(
   postId: number,
   userId: number,
   content: string
-): Comment {
-  const now = new Date().toISOString();
-  const result = getDb()
-    .prepare(
-      "INSERT INTO comments (post_id, user_id, content, created_at) VALUES (?, ?, ?, ?)"
-    )
-    .run(postId, userId, content, now);
-  const row = getDb()
-    .prepare(
-      `SELECT c.id, c.post_id, c.user_id, c.content, c.created_at, u.username, u.avatar
-       FROM comments c JOIN users u ON u.id = c.user_id WHERE c.id = ?`
-    )
-    .get(Number(result.lastInsertRowid)) as unknown as Comment;
-  return row;
+): Promise<Comment> {
+  await ensureDriver();
+  const id = await qInsert(
+    "comments",
+    ["post_id", "user_id", "content", "created_at"],
+    [postId, userId, content, now()]
+  );
+  const row = await qOne<Comment>(
+    `SELECT c.id, c.post_id, c.user_id, c.content, c.created_at, u.username, u.avatar
+     FROM comments c JOIN users u ON u.id = c.user_id WHERE c.id = ?`,
+    [id]
+  );
+  return { ...row!, id: Number(row!.id), post_id: Number(row!.post_id), user_id: Number(row!.user_id) };
 }
 
-// ---------- 统计 ----------
+// ---------------------------------------------------------------------------
+// 统计
+// ---------------------------------------------------------------------------
 
-export function getUserPostCount(userId: number): number {
-  const row = getDb()
-    .prepare("SELECT COUNT(*) AS c FROM posts WHERE user_id = ?")
-    .get(userId) as { c: number };
-  return row.c;
+export async function getUserPostCount(userId: number): Promise<number> {
+  await ensureDriver();
+  const row = await qOne<{ c: number | string }>(
+    "SELECT COUNT(*) AS c FROM posts WHERE user_id = ?",
+    [userId]
+  );
+  return Number(row?.c ?? 0);
 }
 
-export function getLanguageCount(userId: number): number {
-  const row = getDb()
-    .prepare(
-      `SELECT COUNT(DISTINCT l.language) AS c
-       FROM user_progress p JOIN lessons l ON l.id = p.lesson_id
-       WHERE p.user_id = ? AND p.completed = 1`
-    )
-    .get(userId) as { c: number };
-  return row.c;
-}
-
-export function getDbHandle() {
-  return getDb();
+export async function getLanguageCount(userId: number): Promise<number> {
+  await ensureDriver();
+  const row = await qOne<{ c: number | string }>(
+    `SELECT COUNT(DISTINCT l.language) AS c
+     FROM user_progress p JOIN lessons l ON l.id = p.lesson_id
+     WHERE p.user_id = ? AND p.completed = 1`,
+    [userId]
+  );
+  return Number(row?.c ?? 0);
 }

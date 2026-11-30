@@ -39,5 +39,5 @@ export async function getSessionUserId(): Promise<number | null> {
 export async function getSessionUser(): Promise<User | null> {
   const uid = await getSessionUserId();
   if (!uid) return null;
-  return getUserById(uid);
+  return await getUserById(uid);
 }

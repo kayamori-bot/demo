@@ -23,13 +23,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "密码至少 6 个字符" }, { status: 400 });
     }
 
-    if (getUserByEmail(email)) {
+    if (await getUserByEmail(email)) {
       return NextResponse.json({ error: "该邮箱已被注册" }, { status: 409 });
     }
 
     const hash = await bcrypt.hash(password, 10);
     const avatar = AVATARS[Math.floor(Math.random() * AVATARS.length)];
-    const user = createUser(email, username, hash, avatar);
+    const user = await createUser(email, username, hash, avatar);
 
     const token = await signSessionToken(user.id);
     const store = await cookies();

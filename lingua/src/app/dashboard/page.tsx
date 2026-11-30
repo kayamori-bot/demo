@@ -16,12 +16,12 @@ export default async function DashboardPage() {
   const user = await getSessionUser();
   if (!user) redirect("/login");
 
-  const progress = getProgress(user.id);
-  const completedCount = getCompletedCount(user.id);
-  const allLessons = getAllLessons();
+  const progress = await getProgress(user.id);
+  const completedCount = await getCompletedCount(user.id);
+  const allLessons = await getAllLessons();
   const level = computeLevel(user.xp);
-  const unlockedAchievements = getUserAchievements(user.id);
-  const allAchievements = getAllAchievements();
+  const unlockedAchievements = await getUserAchievements(user.id);
+  const allAchievements = await getAllAchievements();
 
   const completedSet = new Set(
     progress.filter((p) => p.completed).map((p) => p.lesson_id)

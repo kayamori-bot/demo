@@ -39,13 +39,15 @@ export function computeLevel(xp: number) {
  * 根据用户当前状态检查并解锁满足条件的成就，
  * 返回本次新解锁的成就列表。
  */
-export function checkAndUnlockAchievements(userId: number): NewAchievement[] {
-  const user = getUserById(userId);
+export async function checkAndUnlockAchievements(
+  userId: number
+): Promise<NewAchievement[]> {
+  const user = await getUserById(userId);
   if (!user) return [];
 
-  const completed = getCompletedCount(userId);
-  const languageCount = getLanguageCount(userId);
-  const postCount = getUserPostCount(userId);
+  const completed = await getCompletedCount(userId);
+  const languageCount = await getLanguageCount(userId);
+  const postCount = await getUserPostCount(userId);
 
   const conditions: Array<{ code: string; ok: boolean }> = [
     { code: "first_lesson", ok: completed >= 1 },
@@ -58,17 +60,14 @@ export function checkAndUnlockAchievements(userId: number): NewAchievement[] {
     { code: "polyglot", ok: languageCount >= 2 },
   ];
 
-  const newly: NewAchievement[] = [];
+  const newly: Array<{ code: string; xp: number }> = [];
   for (const c of conditions) {
     if (!c.ok) continue;
-    const result = unlockAchievement(userId, c.code);
-    if (result.unlocked) {
-      newly.push({ code: c.code, name: "", description: "", icon: "", xp: result.xp });
-    }
+    const result = await unlockAchievement(userId, c.code);
+    if (result.unlocked) newly.push({ code: c.code, xp: result.xp });
   }
 
-  // 填充成就名称/图标等展示信息
-  const all = getAllAchievements();
+  const all = await getAllAchievements();
   return newly.map((n) => {
     const meta = all.find((a) => a.code === n.code);
     return {
@@ -88,15 +87,14 @@ function todayKey(date: Date): string {
 /**
  * 记录一次学习（完成/练习一节课），更新连续学习天数并检查成就。
  */
-export function recordStudy(
+export async function recordStudy(
   userId: number,
   lessonId: string,
   score: number
-): { xpEarned: number; completed: boolean; newAchievements: NewAchievement[] } {
-  const user = getUserById(userId);
-  const progress = saveProgress(userId, lessonId, score);
+): Promise<{ xpEarned: number; completed: boolean; newAchievements: NewAchievement[] }> {
+  const user = await getUserById(userId);
+  const progress = await saveProgress(userId, lessonId, score);
 
-  // 更新连续学习天数
   const today = todayKey(new Date());
   let newStreak = 1;
   if (user && user.last_study_date) {
@@ -113,9 +111,9 @@ export function recordStudy(
       }
     }
   }
-  updateStreak(userId, newStreak, today);
+  await updateStreak(userId, newStreak, today);
 
-  const newAchievements = checkAndUnlockAchievements(userId);
+  const newAchievements = await checkAndUnlockAchievements(userId);
   return {
     xpEarned: progress.xpEarned,
     completed: progress.completed,

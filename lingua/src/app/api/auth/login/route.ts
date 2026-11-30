@@ -14,7 +14,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "请输入邮箱和密码" }, { status: 400 });
     }
 
-    const record = getUserByEmail(email);
+    const record = await getUserByEmail(email);
     if (!record) {
       return NextResponse.json({ error: "邮箱或密码错误" }, { status: 401 });
     }

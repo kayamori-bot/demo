@@ -14,8 +14,8 @@ export default async function LanguagePage({
   if (!language) notFound();
 
   const userId = await getSessionUserId();
-  const lessons = getLessonsByLanguage(lang);
-  const progress = userId ? getProgress(userId) : [];
+  const lessons = await getLessonsByLanguage(lang);
+  const progress = userId ? await getProgress(userId) : [];
   const completedSet = new Set(
     progress.filter((p) => p.completed).map((p) => p.lesson_id)
   );

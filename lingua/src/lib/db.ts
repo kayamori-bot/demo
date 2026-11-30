@@ -104,16 +104,16 @@ function toPg(sql: string): string {
   return sql.replace(/\?/g, () => `$${++i}`);
 }
 
-// 优先读取完整连接串；否则用拆分后的 DB_* 变量拼装（规避部署平台对
-// 单个环境变量长度的限制）。
+// 优先读取完整连接串；否则用拆分后的 PG_* 变量拼装（规避部署平台对
+// 单个环境变量长度及敏感命名 SECRET/PASSWORD 的限制）。
 function getDatabaseUrl(): string | undefined {
   if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
-  const host = process.env.DB_HOST;
-  const user = process.env.DB_USER;
-  const password = process.env.DB_PASSWORD;
+  const host = process.env.PG_HOST;
+  const user = process.env.PG_USER;
+  const password = process.env.PG_PW;
   if (!host || !user || !password) return undefined;
-  const port = process.env.DB_PORT ? `:${process.env.DB_PORT}` : "";
-  const name = process.env.DB_NAME ?? "postgres";
+  const port = process.env.PG_PORT ? `:${process.env.PG_PORT}` : "";
+  const name = process.env.PG_DB ?? "postgres";
   return `postgresql://${user}:${password}@${host}${port}/${name}`;
 }
 

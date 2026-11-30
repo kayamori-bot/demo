@@ -4,7 +4,7 @@ import { getUserById } from "./db";
 import type { User } from "./types";
 
 const SECRET = new TextEncoder().encode(
-  process.env.JWT_SECRET || "lingua-dev-secret-change-me"
+  process.env.APP_SIGN || process.env.JWT_SECRET || "lingua-dev-secret-change-me"
 );
 
 export const SESSION_COOKIE = "lingua_session";

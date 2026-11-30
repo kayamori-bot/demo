@@ -106,14 +106,14 @@ function toPg(sql: string): string {
   return sql.replace(/\?/g, () => `$${++i}`);
 }
 
-function sslConfig(): boolean | undefined {
+function sslConfig(): { rejectUnauthorized: boolean } | undefined {
   const url = process.env.DATABASE_URL;
   if (!url) return undefined;
-  if (process.env.DATABASE_SSL === "true") return true;
-  // 云数据库（Neon/Supabase 等）通常需要 SSL；本地 localhost 不需要。
+  if (process.env.DATABASE_SSL === "false") return undefined;
+  // 云数据库（Neon/Supabase 等）需 SSL；本地 localhost 不需要。
   const isLocal = /localhost|127\.0\.0\.1|::1/i.test(url);
   const wantsSsl = /sslmode=require|sslmode=verify/i.test(url);
-  return !isLocal || wantsSsl ? true : undefined;
+  return !isLocal || wantsSsl ? { rejectUnauthorized: false } : undefined;
 }
 
 async function ensureDriver(): Promise<void> {

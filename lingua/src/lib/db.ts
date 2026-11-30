@@ -1,6 +1,7 @@
 import { Pool } from "pg";
 import path from "node:path";
 import fs from "node:fs";
+import { lookup } from "node:dns/promises";
 import { lessons, achievements } from "./data";
 import type {
   Achievement,
@@ -124,14 +125,52 @@ function sslConfig(url: string): { rejectUnauthorized: boolean } | undefined {
   return !isLocal || wantsSsl ? { rejectUnauthorized: false } : undefined;
 }
 
+// 解析 postgresql:// 连接串为连接参数（不依赖额外依赖包）。
+function parsePgUrl(url: string): {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+} {
+  const m = url.match(
+    /^postgres(?:ql)?:\/\/([^:]*):([^@]*)@([^:/]+)(?::(\d+))?\/(.*)$/
+  );
+  if (!m) throw new Error("无效的 PostgreSQL 连接串");
+  return {
+    user: decodeURIComponent(m[1]),
+    password: decodeURIComponent(m[2]),
+    host: m[3],
+    port: m[4] ? Number(m[4]) : 5432,
+    database: decodeURIComponent(m[5]),
+  };
+}
+
+// 将主机名解析为 IPv4 地址，规避运行时无 IPv6 路由导致的 ENETUNREACH。
+async function resolveHost4(host: string): Promise<string> {
+  if (/^[\d.]+$/.test(host) || host.includes(":")) return host;
+  try {
+    const { address } = await lookup(host, { family: 4 });
+    return address;
+  } catch {
+    return host;
+  }
+}
+
 async function ensureDriver(): Promise<void> {
   if (ready) return;
 
   const databaseUrl = getDatabaseUrl();
   if (databaseUrl) {
     usingPg = true;
+    const cfg = parsePgUrl(databaseUrl);
+    const host = await resolveHost4(cfg.host);
     pool = new Pool({
-      connectionString: databaseUrl,
+      host,
+      port: cfg.port,
+      user: cfg.user,
+      password: cfg.password,
+      database: cfg.database,
       max: 5,
       ssl: sslConfig(databaseUrl),
     });

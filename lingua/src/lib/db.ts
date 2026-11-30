@@ -104,9 +104,20 @@ function toPg(sql: string): string {
   return sql.replace(/\?/g, () => `$${++i}`);
 }
 
-function sslConfig(): { rejectUnauthorized: boolean } | undefined {
-  const url = process.env.DATABASE_URL;
-  if (!url) return undefined;
+// 优先读取完整连接串；否则用拆分后的 DB_* 变量拼装（规避部署平台对
+// 单个环境变量长度的限制）。
+function getDatabaseUrl(): string | undefined {
+  if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
+  const host = process.env.DB_HOST;
+  const user = process.env.DB_USER;
+  const password = process.env.DB_PASSWORD;
+  if (!host || !user || !password) return undefined;
+  const port = process.env.DB_PORT ? `:${process.env.DB_PORT}` : "";
+  const name = process.env.DB_NAME ?? "postgres";
+  return `postgresql://${user}:${password}@${host}${port}/${name}`;
+}
+
+function sslConfig(url: string): { rejectUnauthorized: boolean } | undefined {
   if (process.env.DATABASE_SSL === "false") return undefined;
   const isLocal = /localhost|127\.0\.0\.1|::1/i.test(url);
   const wantsSsl = /sslmode=require|sslmode=verify/i.test(url);
@@ -116,12 +127,13 @@ function sslConfig(): { rejectUnauthorized: boolean } | undefined {
 async function ensureDriver(): Promise<void> {
   if (ready) return;
 
-  if (process.env.DATABASE_URL) {
+  const databaseUrl = getDatabaseUrl();
+  if (databaseUrl) {
     usingPg = true;
     pool = new Pool({
-      connectionString: process.env.DATABASE_URL,
+      connectionString: databaseUrl,
       max: 5,
-      ssl: sslConfig(),
+      ssl: sslConfig(databaseUrl),
     });
     for (const stmt of PG_SCHEMA) {
       await pool.query(stmt);

@@ -220,7 +220,7 @@ function questionHTML(q){
 function renderQuestions(){
   const cfg = QBANK[activeType];
   const start = activeGroup*cfg.groupSize;
-  const qs = cfg.questions.slice(start, start+cfg.groupSize);
+  const qs = cfg.questions.slice(start, start+cfg.groupSize).map(q => Object.assign({type: activeType}, q));
   document.getElementById('questions').innerHTML = qs.map(questionHTML).join('');
   updateProgress();
 }
